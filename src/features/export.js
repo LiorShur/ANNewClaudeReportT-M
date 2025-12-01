@@ -83,7 +83,7 @@ export class ExportController {
           this.exportCurrentRoute();
           break;
         case 'saved':
-          this.showSavedRoutesForExport();
+          await this.showSavedRoutesForExport();
           break;
         case 'all':
           this.exportAllRoutes();

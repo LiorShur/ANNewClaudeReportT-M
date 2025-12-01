@@ -22,6 +22,7 @@ export class AuthController {
       onLogin: [],
       onLogout: []
     };
+    this.firestoreReady = false;
   }
 
   async initialize() {
@@ -37,11 +38,48 @@ export class AuthController {
     // Force setup buttons
     this.forceSetupButtons();
     
+    // Warm up Firestore connection in the background
+    this.warmupFirestore();
+    
     this.isInitialized = true;
     console.log('🔥 Auth controller initialized');
     
   } catch (error) {
     console.error('❌ Auth initialization failed:', error);
+  }
+}
+
+// Warm up Firestore connection to avoid cold start issues
+async warmupFirestore() {
+  try {
+    // Import Firestore functions
+    const { enableNetwork, enableIndexedDbPersistence } = await import("https://www.gstatic.com/firebasejs/10.5.0/firebase-firestore.js");
+    
+    // Try to enable offline persistence (speeds up subsequent queries)
+    try {
+      await enableIndexedDbPersistence(db);
+      console.log('🔥 Firestore offline persistence enabled');
+    } catch (e) {
+      if (e.code === 'failed-precondition') {
+        console.log('⚠️ Persistence failed: multiple tabs open');
+      } else if (e.code === 'unimplemented') {
+        console.log('⚠️ Persistence not supported in this browser');
+      }
+      // Already enabled is also OK
+    }
+    
+    // Try to enable network connection explicitly
+    try {
+      await enableNetwork(db);
+      console.log('🔥 Firestore network enabled');
+    } catch (e) {
+      // enableNetwork may fail if already enabled, that's OK
+    }
+    
+    this.firestoreReady = true;
+    console.log('🔥 Firestore warmed up');
+  } catch (error) {
+    console.warn('⚠️ Firestore warmup failed (non-critical):', error.message);
   }
 }
 
@@ -574,7 +612,7 @@ async saveCurrentRouteToCloud() {
       console.log('📂 No current route data, showing saved routes...');
       
       // Let user select from saved routes
-      const selectedRoute = this.selectRouteForCloudSave(savedSessions);
+      const selectedRoute = await this.selectRouteForCloudSave(savedSessions);
       if (!selectedRoute) {
         console.log('No route selected, cancelling cloud save');
         return;
@@ -821,7 +859,7 @@ async loadUserRoutes() {
       return;
     }
 
-    this.showCloudRoutesList(routes);
+    await this.showCloudRoutesList(routes);
     toast.success(`Found ${routes.length} cloud route${routes.length !== 1 ? 's' : ''}!`);
     
   } catch (error) {
@@ -837,28 +875,53 @@ async loadUserRoutes() {
 
 // UPDATED: Better cloud routes display with more info
 async showCloudRoutesList(routes) {
+  console.log(`📋 Displaying ${routes.length} cloud routes for selection`);
+  
   const choices = routes.map((route, index) => {
     const distance = route.totalDistance?.toFixed(2) || 0;
-    const stats = `${route.displayDate} | ${distance} km | ${route.locationCount} GPS | ${route.photoCount} photos`;
+    const stats = `${route.displayDate || 'Unknown date'} | ${distance} km | ${route.locationCount || 0} GPS | ${route.photoCount || 0} photos`;
     
     return {
-      label: `${route.routeName} (${stats})`,
+      label: `${route.routeName || 'Unnamed Route'} (${stats})`,
       value: index
     };
   });
   
   choices.push({ label: '❌ Cancel', value: 'cancel' });
   
-  const selectedIndex = await modal.choice('Select a route to load:', '☁️ Your Cloud Routes', choices);
+  const choice = await modal.choice('Select a route to load:', '☁️ Your Cloud Routes', choices);
   
-  if (selectedIndex !== null && selectedIndex !== 'cancel') {
-    this.loadCloudRouteData(routes[selectedIndex]);
+  console.log('📋 Modal returned choice:', choice, 'type:', typeof choice);
+  
+  if (choice === null || choice === 'cancel') {
+    console.log('📋 User cancelled selection');
+    return;
+  }
+  
+  // Convert to number if it's a string number
+  const selectedIndex = typeof choice === 'string' ? parseInt(choice, 10) : choice;
+  
+  if (typeof selectedIndex === 'number' && !isNaN(selectedIndex) && selectedIndex >= 0 && selectedIndex < routes.length) {
+    const selectedRoute = routes[selectedIndex];
+    console.log('📋 Selected cloud route:', selectedRoute.id, selectedRoute.routeName);
+    await this.loadCloudRouteData(selectedRoute);
+  } else {
+    console.error('❌ Invalid selection:', choice);
   }
 }
 
 // FIXED: Enhanced route loading with proper map display
 async loadCloudRouteData(route) {
-  const confirmed = await modal.confirm(`Load "${route.routeName}"?\n\nThis will clear your current route data.`, '📥 Load Route');
+  // Validate route object
+  if (!route || typeof route !== 'object') {
+    console.error('❌ Invalid route object:', route);
+    toast.error('Unable to load route - invalid data');
+    return;
+  }
+  
+  console.log('📥 Loading cloud route:', route.id, route.routeName);
+  
+  const confirmed = await modal.confirm(`Load "${route.routeName || 'Unnamed Route'}"?\n\nThis will clear your current route data.`, '📥 Load Route');
   if (!confirmed) return;
 
   const app = window.AccessNatureApp;
@@ -868,7 +931,7 @@ async loadCloudRouteData(route) {
   
   if (state && route.routeData) {
     try {
-      console.log(`📥 Loading cloud route: ${route.routeName}`);
+      console.log(`📥 Loading cloud route data: ${route.routeName}`);
       
       // Clear current data completely
       state.clearRouteData();
@@ -942,14 +1005,16 @@ async updateUserStats() {
   }
 }
 
-  async loadUserRoutes() {
+  async loadUserRoutes(retryCount = 0) {
+    const MAX_RETRIES = 2;
+    
     if (!this.currentUser) {
       this.showAuthError('Please sign in to load your routes');
       return;
     }
 
     try {
-      this.showCloudSyncIndicator('Loading your routes...');
+      this.showCloudSyncIndicator(retryCount > 0 ? 'Retrying...' : 'Loading your routes...');
 
       // Import Firestore functions
       const { collection, query, where, orderBy, getDocs } = await import("https://www.gstatic.com/firebasejs/10.5.0/firebase-firestore.js");
@@ -960,7 +1025,13 @@ async updateUserStats() {
         orderBy('createdAt', 'desc')
       );
 
-      const querySnapshot = await getDocs(routesQuery);
+      // Add timeout (15 seconds)
+      const queryPromise = getDocs(routesQuery);
+      const timeoutPromise = new Promise((_, reject) => 
+        setTimeout(() => reject(new Error('Query timeout')), 15000)
+      );
+      
+      const querySnapshot = await Promise.race([queryPromise, timeoutPromise]);
       const routes = [];
       
       querySnapshot.forEach(doc => {
@@ -975,36 +1046,74 @@ async updateUserStats() {
         return;
       }
 
-      this.showRoutesList(routes);
+      await this.showRoutesList(routes);
       toast.success(`Found ${routes.length} cloud routes!`);
       
     } catch (error) {
       console.error('❌ Failed to load routes:', error);
-      toast.error('Failed to load routes: ' + error.message);
+      
+      // Retry on timeout or unavailable
+      if ((error.message === 'Query timeout' || error.code === 'unavailable') && retryCount < MAX_RETRIES) {
+        console.log(`🔄 Retrying... (${retryCount + 1}/${MAX_RETRIES})`);
+        toast.warning('Connection slow, retrying...');
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        return this.loadUserRoutes(retryCount + 1);
+      }
+      
+      if (error.message === 'Query timeout') {
+        toast.error('Request timed out. Please check your internet connection and try again.');
+      } else {
+        toast.error('Failed to load routes: ' + error.message);
+      }
     }
   }
 
   async showRoutesList(routes) {
+    console.log(`📋 Displaying ${routes.length} routes for selection`);
+    
     const choices = routes.map((route, index) => {
       const date = new Date(route.createdAt).toLocaleDateString();
       const distance = route.totalDistance?.toFixed(2) || 0;
       return {
-        label: `${route.routeName} (${date}) - ${distance} km`,
+        label: `${route.routeName || 'Unnamed Route'} (${date}) - ${distance} km`,
         value: index
       };
     });
     
     choices.push({ label: '❌ Cancel', value: 'cancel' });
     
-    const selectedIndex = await modal.choice('Select a route to load:', '📂 Your Routes', choices);
+    const choice = await modal.choice('Select a route to load:', '📂 Your Routes', choices);
     
-    if (selectedIndex !== null && selectedIndex !== 'cancel') {
-      this.loadRouteData(routes[selectedIndex]);
+    console.log('📋 Modal returned choice:', choice, 'type:', typeof choice);
+    
+    if (choice === null || choice === 'cancel') {
+      console.log('📋 User cancelled selection');
+      return;
+    }
+    
+    // Convert to number if it's a string number
+    const selectedIndex = typeof choice === 'string' ? parseInt(choice, 10) : choice;
+    
+    if (typeof selectedIndex === 'number' && !isNaN(selectedIndex) && selectedIndex >= 0 && selectedIndex < routes.length) {
+      const selectedRoute = routes[selectedIndex];
+      console.log('📋 Selected route:', selectedRoute.id, selectedRoute.routeName);
+      await this.loadRouteData(selectedRoute);
+    } else {
+      console.error('❌ Invalid selection:', choice);
     }
   }
 
   async loadRouteData(route) {
-  const confirmed = await modal.confirm(`Load "${route.routeName}"? This will clear your current route data.`, '📥 Load Route');
+  // Validate route object
+  if (!route || typeof route !== 'object') {
+    console.error('❌ Invalid route object:', route);
+    toast.error('Unable to load route - invalid data');
+    return;
+  }
+  
+  console.log('📥 Loading route:', route.id, route.routeName);
+  
+  const confirmed = await modal.confirm(`Load "${route.routeName || 'Unnamed Route'}"? This will clear your current route data.`, '📥 Load Route');
   if (!confirmed) return;
 
   const app = window.AccessNatureApp;
@@ -1016,9 +1125,11 @@ async updateUserStats() {
     state.clearRouteData();
     
     // Load route data
-    route.routeData.forEach(point => {
-      state.addRoutePoint(point);
-    });
+    if (route.routeData && Array.isArray(route.routeData)) {
+      route.routeData.forEach(point => {
+        state.addRoutePoint(point);
+      });
+    }
     
     // Set distance and time
     if (route.totalDistance) {
@@ -1504,43 +1615,43 @@ async makeAllMyGuidesPublic() {
   }
 }
 
-// UPDATED: Load and display user's trail guides with better error handling
-async loadMyTrailGuides() {
+// UPDATED: Load and display user's trail guides with better error handling and retry
+async loadMyTrailGuides(retryCount = 0) {
+  const MAX_RETRIES = 2;
+  
   if (!this.currentUser) {
     this.showAuthError('Please sign in to view your trail guides');
     return;
   }
 
   try {
-    console.log('📂 Loading user trail guides...');
-    this.showCloudSyncIndicator('Loading your trail guides...');
+    console.log(`📂 Loading user trail guides... ${retryCount > 0 ? `(retry ${retryCount})` : ''}`);
+    this.showCloudSyncIndicator(retryCount > 0 ? 'Retrying...' : 'Loading your trail guides...');
     
-    // Import Firestore functions with timeout
-    const { collection, query, where, orderBy, getDocs } = await import("https://www.gstatic.com/firebasejs/10.5.0/firebase-firestore.js");
+    // Import Firestore functions
+    const { collection, query, where, getDocs } = await import("https://www.gstatic.com/firebasejs/10.5.0/firebase-firestore.js");
     
-    // Create query with error handling
+    console.log('🔍 Querying for userId:', this.currentUser.uid);
+    
+    // Create filtered query
     let guidesQuery;
     try {
       guidesQuery = query(
         collection(db, 'trail_guides'),
-        where('userId', '==', this.currentUser.uid),
-        orderBy('generatedAt', 'desc')
-      );
-    } catch (indexError) {
-      console.warn('Index not available, using simple query:', indexError);
-      // Fallback to simple query without orderBy
-      guidesQuery = query(
-        collection(db, 'trail_guides'),
         where('userId', '==', this.currentUser.uid)
       );
+    } catch (queryError) {
+      console.error('❌ Query creation failed:', queryError);
+      toast.error('Failed to create query: ' + queryError.message);
+      return;
     }
 
     console.log('📤 Executing Firestore query...');
     
-    // Add timeout to the query
+    // Add timeout to the query (15 seconds to allow for slow connections)
     const queryPromise = getDocs(guidesQuery);
     const timeoutPromise = new Promise((_, reject) => 
-      setTimeout(() => reject(new Error('Query timeout')), 10000)
+      setTimeout(() => reject(new Error('Query timeout')), 15000)
     );
     
     const querySnapshot = await Promise.race([queryPromise, timeoutPromise]);
@@ -1565,15 +1676,24 @@ async loadMyTrailGuides() {
       return;
     }
     
-    this.displayMyGuides(guides);
-    toast.success(`Loaded ${guides.length} trail guide${guides.length !== 1 ? 's' : ''}!`);
+    // Show the guides list - don't show success toast here as it's confusing
+    await this.displayMyGuides(guides);
     
   } catch (error) {
     console.error('❌ Failed to load trail guides:', error);
     
+    // Retry on timeout or unavailable errors
+    if ((error.message === 'Query timeout' || error.code === 'unavailable') && retryCount < MAX_RETRIES) {
+      console.log(`🔄 Retrying... (${retryCount + 1}/${MAX_RETRIES})`);
+      toast.warning('Connection slow, retrying...');
+      // Wait a moment before retrying
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      return this.loadMyTrailGuides(retryCount + 1);
+    }
+    
     // Handle specific error types
     if (error.message === 'Query timeout') {
-      toast.error('Request timed out. Please check your internet connection.');
+      toast.error('Request timed out. Please check your internet connection and try again.');
     } else if (error.code === 'permission-denied') {
       toast.error('Permission denied. Please check your Firestore security rules.');
     } else if (error.code === 'unavailable') {
@@ -1594,33 +1714,53 @@ async loadMyTrailGuides() {
 
 // Manage individual guide
 async manageGuide(guide) {
+  // Validate guide object
+  if (!guide || typeof guide !== 'object') {
+    console.error('❌ Invalid guide object:', guide);
+    toast.error('Unable to manage guide - invalid data');
+    return;
+  }
+  
+  console.log('📋 Managing guide:', guide.id, guide.routeName);
+  
   const toggleLabel = guide.isPublic ? '🔒 Make Private' : '🌍 Make Public';
   
-  const choice = await modal.choice(`Manage "${guide.routeName}":`, '🌐 Trail Guide', [
+  const choice = await modal.choice(`Manage "${guide.routeName || 'Unnamed Guide'}":`, '🌐 Trail Guide', [
     { label: '👁️ View Trail Guide', value: 'view' },
     { label: toggleLabel, value: 'toggle' },
     { label: '🗑️ Delete Guide', value: 'delete' },
     { label: '❌ Cancel', value: 'cancel' }
   ]);
   
+  console.log('📋 User chose:', choice);
+  
   switch (choice) {
     case 'view':
-      this.viewTrailGuide(guide.id);
+      console.log('👁️ Opening trail guide:', guide.id);
+      await this.viewTrailGuide(guide.id);
       break;
     case 'toggle':
-      this.toggleTrailGuideVisibility(guide.id, !guide.isPublic);
+      await this.toggleTrailGuideVisibility(guide.id, !guide.isPublic);
       break;
     case 'delete':
-      this.deleteTrailGuide(guide.id);
+      await this.deleteTrailGuide(guide.id);
       break;
     default:
-      // Cancel or invalid choice
+      console.log('📋 Cancelled or invalid choice');
       break;
   }
 }
 
 // NEW: Display user's guides in the panel
 async displayMyGuides(guides) {
+  // Validate guides array
+  if (!guides || !Array.isArray(guides) || guides.length === 0) {
+    toast.info('No trail guides to display');
+    return;
+  }
+  
+  console.log(`📋 Displaying ${guides.length} guides for selection`);
+  
   const choices = guides.map((guide, index) => {
     const date = new Date(guide.generatedAt).toLocaleDateString();
     const stats = guide.metadata || {};
@@ -1628,7 +1768,7 @@ async displayMyGuides(guides) {
     const distance = (stats.totalDistance || 0).toFixed(1);
     
     return {
-      label: `${visibility} ${guide.routeName} (${date}, ${distance} km)`,
+      label: `${visibility} ${guide.routeName || 'Unnamed'} (${date}, ${distance} km)`,
       value: index
     };
   });
@@ -1637,8 +1777,25 @@ async displayMyGuides(guides) {
   
   const choice = await modal.choice('Select a guide to manage:', '🌐 Your Trail Guides', choices);
   
-  if (choice !== null && choice !== 'cancel') {
-    this.manageGuide(guides[choice]);
+  console.log('📋 Modal returned choice:', choice, 'type:', typeof choice);
+  
+  // Handle the selection
+  if (choice === null || choice === 'cancel') {
+    console.log('📋 User cancelled selection');
+    return;
+  }
+  
+  // Convert to number if it's a string number
+  const selectedIndex = typeof choice === 'string' ? parseInt(choice, 10) : choice;
+  
+  console.log('📋 Selected index:', selectedIndex, 'guides available:', guides.length);
+  
+  if (typeof selectedIndex === 'number' && !isNaN(selectedIndex) && selectedIndex >= 0 && selectedIndex < guides.length) {
+    const selectedGuide = guides[selectedIndex];
+    console.log('📋 Selected guide:', selectedGuide.id, selectedGuide.routeName);
+    await this.manageGuide(selectedGuide);
+  } else {
+    console.error('❌ Invalid selection:', choice);
   }
 }
 
@@ -1913,26 +2070,33 @@ forceSetupButtons() {
       console.log('✅ loadMyGuidesBtn setup complete');
       return true;
     } else {
-      console.warn('⚠️ loadMyGuidesBtn not found');
+      // Only warn if we're on tracker.html where the button should exist
+      if (window.location.pathname.includes('tracker')) {
+        console.warn('⚠️ loadMyGuidesBtn not found on tracker page');
+      }
       return false;
     }
   };
   
   // Try setup immediately
   if (!setupButtons()) {
-    // If failed, retry with delays
-    setTimeout(setupButtons, 500);
-    setTimeout(setupButtons, 1000);
-    setTimeout(setupButtons, 2000);
-    setTimeout(setupButtons, 5000);
+    // If failed and we're on tracker page, retry with delays
+    if (window.location.pathname.includes('tracker')) {
+      setTimeout(setupButtons, 500);
+      setTimeout(setupButtons, 1000);
+      setTimeout(setupButtons, 2000);
+    }
   }
 }
 }
 
-// Auto-initialize when imported
+// Auto-initialize when imported - only on tracker page
 const authController = new AuthController();
 document.addEventListener('DOMContentLoaded', () => {
-  authController.initialize();
+  // Only auto-initialize on tracker.html - landing page has its own auth controller
+  if (window.location.pathname.includes('tracker')) {
+    authController.initialize();
+  }
 });
 
 export default authController;

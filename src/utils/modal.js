@@ -467,7 +467,8 @@ class ModalManager {
   choice(message, title, choices) {
     const buttons = choices.map((c, i) => ({
       label: c.label,
-      action: c.value || c.label,
+      // Use nullish coalescing to handle value of 0 correctly
+      action: c.value !== undefined && c.value !== null ? c.value : c.label,
       variant: i === choices.length - 1 ? 'primary' : 'secondary'
     }));
     

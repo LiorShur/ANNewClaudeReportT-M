@@ -99,7 +99,7 @@ formatTime(milliseconds) {
 }
 
 // UPDATED: Stop method to preserve elapsed time
-stop() {
+async stop() {
   if (!this.isTracking) {
     console.warn('Tracking not active');
     return false;
@@ -124,8 +124,8 @@ stop() {
   this.appState.setTrackingState(false);
   this.updateTrackingButtons();
 
-  // Prompt for save
-  this.promptForSave();
+  // Prompt for save (await to ensure proper sequencing)
+  await this.promptForSave();
 
   console.log('✅ GPS tracking stopped');
   return true;
@@ -321,7 +321,7 @@ stop() {
     const wantsToSave = await modal.confirm(routeStats, 'Save Route?');
     
     if (wantsToSave) {
-      this.saveRoute();
+      await this.saveRoute();
     } else {
       // Ask if they want to discard
       const confirmDiscard = await modal.confirm('All route data will be lost!', '⚠️ Discard Route?');
@@ -329,7 +329,7 @@ stop() {
         this.discardRoute();
       } else {
         // Give them another chance to save
-        this.saveRoute();
+        await this.saveRoute();
       }
     }
   }
@@ -454,6 +454,8 @@ async generateTrailGuide(routeId, routeData, routeInfo, accessibilityData, authC
     
     const htmlContent = exportController.generateRouteSummaryHTML(routeData, routeInfo, accessibilityData);
     const user = authController.getCurrentUser();
+    
+    console.log('🔍 Saving trail guide for userId:', user?.uid);
     
     // Create trail guide document
     const trailGuideDoc = {

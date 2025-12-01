@@ -14,6 +14,7 @@ class LandingPageController {
     this.allFeaturedTrails = [];      // Store ALL trails
     this.displayedFeaturedCount = 0;  // How many currently shown
     this.featuredBatchSize = 6;       // Load 6 at a time
+    this.publicGuidesCache = null;    // Cache for shared queries
   }
 
 async initialize() {
@@ -297,45 +298,61 @@ async searchTrails() {
 
   // Stats Functions
 // UPDATED: Load community stats without count queries
-async loadCommunityStats() {
+async loadCommunityStats(retryCount = 0) {
+  const MAX_RETRIES = 3;
+  
   try {
     console.log('Loading community stats...');
     
-    const { collection, query, where, getDocs } = await import("https://www.gstatic.com/firebasejs/10.5.0/firebase-firestore.js");
+    // If we already loaded public guides, use cached data
+    if (this.publicGuidesCache && this.publicGuidesCache.length > 0) {
+      console.log('Using cached public guides for stats');
+      this.calculateAndDisplayStats(this.publicGuidesCache);
+      return;
+    }
     
-    // Remove the orderBy to avoid index requirements
+    // Wait for any other Firebase operations to complete
+    await new Promise(resolve => setTimeout(resolve, 100 + (retryCount * 500)));
+    
+    const { collection, query, where, getDocs, getDocsFromServer } = await import("https://www.gstatic.com/firebasejs/10.5.0/firebase-firestore.js");
+    
+    // Query public guides
     const publicGuidesQuery = query(
       collection(db, 'trail_guides'), 
       where('isPublic', '==', true)
     );
     
-    const guidesSnapshot = await getDocs(publicGuidesQuery);
+    // Try getDocsFromServer first to avoid cache conflicts, fall back to getDocs
+    let guidesSnapshot;
+    try {
+      guidesSnapshot = await getDocsFromServer(publicGuidesQuery);
+    } catch (serverError) {
+      console.log('Server query failed, trying cached:', serverError.message);
+      guidesSnapshot = await getDocs(publicGuidesQuery);
+    }
     
-    let totalKm = 0;
-    let accessibleTrails = 0;
-    const uniqueUsers = new Set();
-    const publicGuidesCount = guidesSnapshot.size;
-    
+    // Cache the results for loadFeaturedTrails
+    this.publicGuidesCache = [];
     guidesSnapshot.forEach(doc => {
-      const data = doc.data();
-      totalKm += data.metadata?.totalDistance || 0;
-      uniqueUsers.add(data.userId);
-      
-      if (data.accessibility?.wheelchairAccess === 'Fully Accessible') {
-        accessibleTrails++;
-      }
+      this.publicGuidesCache.push({
+        id: doc.id,
+        ...doc.data()
+      });
     });
     
-    // Update display with animation
-    this.animateNumber('publicGuides', publicGuidesCount);
-    this.animateNumber('totalKm', Math.round(totalKm));
-    this.animateNumber('accessibleTrails', accessibleTrails);
-    this.animateNumber('totalUsers', uniqueUsers.size);
-    
+    this.calculateAndDisplayStats(this.publicGuidesCache);
     console.log('Community stats loaded successfully');
     
   } catch (error) {
     console.error('Failed to load community stats:', error);
+    
+    // Retry on Target ID error
+    if (error.message && error.message.includes('Target ID') && retryCount < MAX_RETRIES) {
+      console.log(`🔄 Retrying community stats... (${retryCount + 1}/${MAX_RETRIES})`);
+      // Exponential backoff
+      await new Promise(resolve => setTimeout(resolve, 1000 * (retryCount + 1)));
+      return this.loadCommunityStats(retryCount + 1);
+    }
     
     // Set default values if failing
     this.updateElement('publicGuides', '0');
@@ -345,29 +362,73 @@ async loadCommunityStats() {
   }
 }
 
-// UPDATED: Load featured trails with better error handling
+// Helper to calculate and display stats
+calculateAndDisplayStats(guides) {
+  let totalKm = 0;
+  let accessibleTrails = 0;
+  const uniqueUsers = new Set();
+  const publicGuidesCount = guides.length;
+  
+  guides.forEach(data => {
+    totalKm += data.metadata?.totalDistance || 0;
+    uniqueUsers.add(data.userId);
+    
+    if (data.accessibility?.wheelchairAccess === 'Fully Accessible') {
+      accessibleTrails++;
+    }
+  });
+  
+  // Update display with animation
+  this.animateNumber('publicGuides', publicGuidesCount);
+  this.animateNumber('totalKm', Math.round(totalKm));
+  this.animateNumber('accessibleTrails', accessibleTrails);
+  this.animateNumber('totalUsers', uniqueUsers.size);
+}
+
+// UPDATED: Load featured trails using cached data if available
 async loadFeaturedTrails() {
   try {
     console.log('📍 Loading featured trails...');
     
-    const { collection, query, where, getDocs } = 
-      await import("https://www.gstatic.com/firebasejs/10.5.0/firebase-firestore.js");
+    let guides;
     
-    // Get ALL public guides
-    const featuredQuery = query(
-      collection(db, 'trail_guides'),
-      where('isPublic', '==', true)
-    );
+    // Use cached data if available (from loadCommunityStats)
+    if (this.publicGuidesCache && this.publicGuidesCache.length > 0) {
+      console.log('📍 Using cached public guides for featured trails');
+      guides = this.publicGuidesCache;
+    } else {
+      // Load fresh if no cache
+      const { collection, query, where, getDocs, getDocsFromServer } = 
+        await import("https://www.gstatic.com/firebasejs/10.5.0/firebase-firestore.js");
+      
+      const featuredQuery = query(
+        collection(db, 'trail_guides'),
+        where('isPublic', '==', true)
+      );
     
-    const querySnapshot = await getDocs(featuredQuery);
-    this.allFeaturedTrails = [];  // ✅ Store ALL
-    
-    querySnapshot.forEach(doc => {
-      this.allFeaturedTrails.push({
-        id: doc.id,
-        ...doc.data()
+      // Try getDocsFromServer first to avoid cache conflicts
+      let querySnapshot;
+      try {
+        querySnapshot = await getDocsFromServer(featuredQuery);
+      } catch (serverError) {
+        console.log('Server query failed, trying cached:', serverError.message);
+        querySnapshot = await getDocs(featuredQuery);
+      }
+      
+      guides = [];
+      
+      querySnapshot.forEach(doc => {
+        guides.push({
+          id: doc.id,
+          ...doc.data()
+        });
       });
-    });
+      
+      // Cache for future use
+      this.publicGuidesCache = guides;
+    }
+    
+    this.allFeaturedTrails = guides;
     
     // Sort by date
     this.allFeaturedTrails.sort((a, b) => 
@@ -378,10 +439,19 @@ async loadFeaturedTrails() {
     
     // Display first batch
     this.displayedFeaturedCount = 0;
-    this.displayFeaturedBatch();  // ✅ New method
+    this.displayFeaturedBatch();
     
   } catch (error) {
     console.error('❌ Failed to load featured trails:', error);
+    
+    // Retry on Target ID error
+    if (error.message && error.message.includes('Target ID') && !this._featuredRetried) {
+      console.log('🔄 Retrying featured trails...');
+      this._featuredRetried = true;
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      return this.loadFeaturedTrails();
+    }
+    
     this.showFeaturedPlaceholder();
   }
 }
@@ -1063,7 +1133,7 @@ async loadMyTrailGuides() {
       return;
     }
     
-    this.displayLandingGuides(guides);
+    await this.displayLandingGuides(guides);
     
   } catch (error) {
     console.error('Failed to load trail guides:', error);
@@ -1089,7 +1159,7 @@ async displayLandingGuides(guides) {
   const choice = await modal.choice('Select a guide to view:', '🌐 Your Trail Guides', choices);
   
   if (choice !== null && choice !== 'cancel') {
-    this.viewTrailGuide(guides[choice].id);
+    await this.viewTrailGuide(guides[choice].id);
   }
 }
 }
@@ -1501,25 +1571,23 @@ async function initAccessReport() {
   });
 }
 
-// Call in your DOMContentLoaded
-document.addEventListener('DOMContentLoaded', async () => {
-  // Your existing code...
-  await initAccessReport();
-});
-
-
-// Export for use in other modules
-export { LandingAuthController };
-
 // Initialize landing page when DOM is ready
 document.addEventListener('DOMContentLoaded', async () => {
-  const landingController = new LandingPageController();
-  await landingController.initialize();
-  landingController.setupGlobalFunctions();
-  
-  // Make controller available globally
-  window.LandingPageController = landingController;
+  try {
+    // Initialize landing page controller
+    const landingController = new LandingPageController();
+    await landingController.initialize();
+    landingController.setupGlobalFunctions();
+    
+    // Make controller available globally
+    window.LandingPageController = landingController;
+    
+    // Initialize access report if available
+    await initAccessReport();
+  } catch (error) {
+    console.error('Failed to initialize landing page:', error);
+  }
 });
 
-
-export { LandingPageController };
+// Export for use in other modules
+export { LandingAuthController, LandingPageController };
